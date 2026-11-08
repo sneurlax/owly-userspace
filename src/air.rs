@@ -66,10 +66,7 @@ impl SimAirHub {
     }
 
     /// Attaches a live `DLT_IEEE802_11_RADIO` PCAP writer recording every transmitted frame.
-    pub fn with_pcap<W: Write + Send + 'static>(
-        mut self,
-        writer: W,
-    ) -> std::io::Result<Self> {
+    pub fn with_pcap<W: Write + Send + 'static>(mut self, writer: W) -> std::io::Result<Self> {
         let boxed: Box<dyn Write + Send> = Box::new(writer);
         let pcap = PcapWriter::new(boxed)?;
         self.pcap = Some(Arc::new(Mutex::new(pcap)));
@@ -129,7 +126,8 @@ impl SimAirHub {
                 continue;
             }
             if let Some(peer) = self.radios.get_mut(&peer_id) {
-                peer.rx_queue.push_back((self.rssi_dbm, frame.bytes.clone()));
+                peer.rx_queue
+                    .push_back((self.rssi_dbm, frame.bytes.clone()));
                 self.stats.delivered = self.stats.delivered.saturating_add(1);
             }
         }

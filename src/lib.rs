@@ -18,6 +18,7 @@ pub mod node;
 pub mod pcap;
 pub mod phy;
 pub mod tls;
+pub mod usb_radio;
 
 pub use air::{AirStats, SimAirHub};
 pub use node::{

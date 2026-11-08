@@ -141,10 +141,7 @@ impl UserspaceTls {
         }
         if matches!(
             sock.state(),
-            tcp::State::CloseWait
-                | tcp::State::Closed
-                | tcp::State::TimeWait
-                | tcp::State::LastAck
+            tcp::State::CloseWait | tcp::State::Closed | tcp::State::TimeWait | tcp::State::LastAck
         ) && !sock.can_recv()
             && !sock.may_recv()
         {

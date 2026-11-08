@@ -1,6 +1,3 @@
-use std::net::{Ipv6Addr, SocketAddrV6};
-use std::time::Duration;
-
 use owly_userspace::air::SimAirHub;
 use owly_userspace::owly_airdrop::proto::mdns::{BrowseEvent, RECEIVER_FLAGS, SUPPORTS_DVZIP};
 use owly_userspace::owly_airdrop::proto::sender::Outcome;
@@ -111,9 +108,7 @@ fn run_transfer_over_sim(
             final_outcome = tx_node.take_transfer_outcome();
         }
 
-        if final_outcome.is_some()
-            && (!accept_transfer || !received_files.is_empty())
-        {
+        if final_outcome.is_some() && (!accept_transfer || !received_files.is_empty()) {
             break;
         }
         now_us += dt_us;
@@ -130,7 +125,10 @@ fn full_7_layer_file_transfer_gzip_and_dvzip() {
     let pcap_path = dir.path().join("awdl_7layer.pcap");
 
     let payload = vec![
-        ("hello.txt".to_string(), b"Pure Rust 7-layer AirDrop!\n".to_vec()),
+        (
+            "hello.txt".to_string(),
+            b"Pure Rust 7-layer AirDrop!\n".to_vec(),
+        ),
         ("binary.bin".to_string(), vec![0xA5; 24 * 1024]),
     ];
 
@@ -150,12 +148,8 @@ fn full_7_layer_file_transfer_gzip_and_dvzip() {
     );
 
     // 3. DVZip mode (advertises SUPPORTS_DVZIP)
-    let (outcome_dvz, rx_dvz, disc_dvz) = run_transfer_over_sim(
-        RECEIVER_FLAGS | SUPPORTS_DVZIP,
-        None,
-        true,
-        payload.clone(),
-    );
+    let (outcome_dvz, rx_dvz, disc_dvz) =
+        run_transfer_over_sim(RECEIVER_FLAGS | SUPPORTS_DVZIP, None, true, payload.clone());
     assert_eq!(disc_dvz.as_deref(), Some("Userspace Rx"));
     assert_eq!(outcome_dvz, Outcome::Delivered);
     assert_eq!(rx_dvz, payload);
@@ -297,9 +291,21 @@ fn three_node_mesh_under_packet_loss() {
         now_us += 2_000;
     }
 
-    assert!(n1.valid_peers().len() >= 2, "n1 peers: {:?}", n1.valid_peers());
-    assert!(n2.valid_peers().len() >= 2, "n2 peers: {:?}", n2.valid_peers());
-    assert!(n3.valid_peers().len() >= 2, "n3 peers: {:?}", n3.valid_peers());
+    assert!(
+        n1.valid_peers().len() >= 2,
+        "n1 peers: {:?}",
+        n1.valid_peers()
+    );
+    assert!(
+        n2.valid_peers().len() >= 2,
+        "n2 peers: {:?}",
+        n2.valid_peers()
+    );
+    assert!(
+        n3.valid_peers().len() >= 2,
+        "n3 peers: {:?}",
+        n3.valid_peers()
+    );
     assert!(hub.stats().dropped_loss > 0, "expected nonzero loss drops");
     assert_eq!(outcome, Some(Outcome::Delivered));
     assert_eq!(rx_files, want);
@@ -308,6 +314,9 @@ fn three_node_mesh_under_packet_loss() {
 #[cfg(feature = "udp")]
 #[tokio::test]
 async fn udp_radiotap_bridge_transfer() {
+    use std::net::{Ipv6Addr, SocketAddrV6};
+    use std::time::Duration;
+
     use owly_userspace::air::udp::UdpRadiotapAir;
 
     let ch = Channel(149);
@@ -315,8 +324,10 @@ async fn udp_radiotap_bridge_transfer() {
     let mac_tx = MacAddr([0x02, 0xde, 0xad, 0xbe, 0xef, 0x02]);
 
     // Reserve two loopback UDP ports cleanly before cross-connecting them.
-    let probe_rx = std::net::UdpSocket::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0)).unwrap();
-    let probe_tx = std::net::UdpSocket::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0)).unwrap();
+    let probe_rx =
+        std::net::UdpSocket::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0)).unwrap();
+    let probe_tx =
+        std::net::UdpSocket::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0)).unwrap();
     let addr_rx = probe_rx.local_addr().unwrap();
     let addr_tx = probe_tx.local_addr().unwrap();
     drop(probe_rx);
@@ -339,7 +350,10 @@ async fn udp_radiotap_bridge_transfer() {
         .unwrap();
     tx_node.enable_browser(0);
 
-    let payload = vec![("udp.txt".to_string(), b"across UDP radiotap bridge".to_vec())];
+    let payload = vec![(
+        "udp.txt".to_string(),
+        b"across UDP radiotap bridge".to_vec(),
+    )];
     let mut now_us = 0u64;
     let mut sent = false;
     let mut rx_files = Vec::new();

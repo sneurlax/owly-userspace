@@ -32,11 +32,19 @@ fn main() {
     let tx_id = hub.register(channel);
 
     let mut rx = UserspaceNode::new(
-        default_awdl_config(MacAddr([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]), "demo-rx", channel),
+        default_awdl_config(
+            MacAddr([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]),
+            "demo-rx",
+            channel,
+        ),
         0,
     );
     let mut tx = UserspaceNode::new(
-        default_awdl_config(MacAddr([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]), "demo-tx", channel),
+        default_awdl_config(
+            MacAddr([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]),
+            "demo-tx",
+            channel,
+        ),
         0,
     );
 

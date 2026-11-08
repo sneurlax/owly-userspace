@@ -1,0 +1,429 @@
+//! Pure-Rust (`#![forbid(unsafe_code)]`) USB Wi-Fi dongle wire framing and `nusb` transport.
+//!
+//! Provides clean-room USB bulk/control framing codecs for the two chipsets
+//! validated for active-monitor AWDL (`owly-radio`):
+//! - [`Mt7612uCodec`]: MediaTek MT7612U (`mt76x2u`, dual-band 5 GHz channels 44/149)
+//! - [`Ar9271Codec`]: Qualcomm Atheros AR9271 (`ath9k_htc`, 2.4 GHz channel 6)
+
+use owly_awdl::Frame;
+use owly_awdl::channel::Channel;
+
+/// USB control transfer descriptor (`bmRequestType = 0x40` / `0xC0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VendorCtrlTransfer {
+    pub request_type: u8,
+    pub request: u8,
+    pub value: u16,
+    pub index: u16,
+    pub data: Vec<u8>,
+}
+
+/// Abstract wire encapsulation/decapsulation for userspace USB Wi-Fi bulk URBs.
+pub trait RadioWire {
+    fn name(&self) -> &'static str;
+    fn encapsulate_tx(&self, frame: &Frame) -> Vec<u8>;
+    fn decapsulate_rx(&self, usb_packet: &[u8]) -> Option<(Option<i8>, Vec<u8>)>;
+}
+
+/// MediaTek MT7612U (`mt76x2u`) USB bulk TXWI/RXWI and vendor-control framing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Mt7612uCodec;
+
+impl Mt7612uCodec {
+    pub const SUPPORTED_USB_IDS: &[(u16, u16)] = &[
+        (0x0e8d, 0x7612),
+        (0x0e8d, 0x7632),
+        (0x0b05, 0x17eb),
+        (0x0846, 0x9053),
+    ];
+    pub const TX_DMA_INFO_LEN: usize = 4;
+    pub const TXWI_LEN: usize = 20;
+    pub const TX_TRAILER_LEN: usize = 4;
+    pub const RX_DMA_INFO_LEN: usize = 4;
+    pub const RXWI_LEN: usize = 24;
+
+    pub const VEND_DEV_MODE: u8 = 0x01;
+    pub const VEND_MULTI_WRITE: u8 = 0x02;
+    pub const VEND_READ_CFG: u8 = 0x43;
+    pub const VEND_WRITE_CFG: u8 = 0x46;
+
+    const RX_MAGIC_TAG: u16 = 0x7612;
+
+    /// Encodes a simulated or hardware RX packet (`RX_DMA_INFO + RXWI + 802.11 MPDU`).
+    pub fn encode_rx_packet(mpdu: &[u8], rssi_dbm: i8) -> Vec<u8> {
+        let rx_total = u16::try_from(Self::RXWI_LEN + mpdu.len()).unwrap_or(u16::MAX);
+        let dma_info = u32::from(rx_total) | (u32::from(Self::RX_MAGIC_TAG) << 16);
+
+        let mut rxwi = [0u8; Self::RXWI_LEN];
+        // w1[27:16] carries exact MPDU byte length in MT76x2 RXWI.
+        let mpdu_len = u16::try_from(mpdu.len()).unwrap_or(u16::MAX) & 0x0fff;
+        let w1 = u32::from(mpdu_len) << 16;
+        rxwi[4..8].copy_from_slice(&w1.to_le_bytes());
+        // w2[7:0] carries RSSI0 signed dBm.
+        rxwi[8] = rssi_dbm as u8;
+        rxwi[9] = rssi_dbm as u8;
+
+        let mut out = Vec::with_capacity(Self::RX_DMA_INFO_LEN + Self::RXWI_LEN + mpdu.len());
+        out.extend_from_slice(&dma_info.to_le_bytes());
+        out.extend_from_slice(&rxwi);
+        out.extend_from_slice(mpdu);
+        out
+    }
+
+    /// Reads a 32-bit MAC/BBP register (`MT_VEND_READ_CFG`).
+    pub fn vendor_read_reg(addr: u32) -> VendorCtrlTransfer {
+        VendorCtrlTransfer {
+            request_type: 0xc0,
+            request: Self::VEND_READ_CFG,
+            value: (addr >> 16) as u16,
+            index: addr as u16,
+            data: vec![0u8; 4],
+        }
+    }
+
+    /// Writes a 32-bit MAC/BBP register (`MT_VEND_WRITE_CFG`).
+    pub fn vendor_write_reg(addr: u32, val: u32) -> VendorCtrlTransfer {
+        VendorCtrlTransfer {
+            request_type: 0x40,
+            request: Self::VEND_WRITE_CFG,
+            value: (addr >> 16) as u16,
+            index: addr as u16,
+            data: val.to_le_bytes().to_vec(),
+        }
+    }
+
+    /// Generates clean-room register configuration transfers for an AWDL 20 MHz channel.
+    pub fn channel_config_transfers(channel: Channel) -> Result<Vec<VendorCtrlTransfer>, String> {
+        let freq_mhz: u32 = match channel.0 {
+            1..=13 => 2407 + u32::from(channel.0) * 5,
+            36..=165 => 5000 + u32::from(channel.0) * 5,
+            other => return Err(format!("unsupported MT7612U channel {other}")),
+        };
+        let band_bit = if channel.0 >= 36 { 1u32 } else { 0u32 };
+        Ok(vec![
+            Self::vendor_write_reg(0x0200, freq_mhz),
+            Self::vendor_write_reg(0x0204, band_bit),
+            Self::vendor_write_reg(0x1400, 0x0000_000f), // promiscuous monitor + control RX filter
+        ])
+    }
+}
+
+impl RadioWire for Mt7612uCodec {
+    fn name(&self) -> &'static str {
+        "mt7612u-usb"
+    }
+
+    fn encapsulate_tx(&self, frame: &Frame) -> Vec<u8> {
+        let raw_len = Self::TXWI_LEN + frame.bytes.len();
+        let padded_len = (raw_len + 3) & !3;
+        // MT_TXD_INFO: bits[15:0]=len, bit 27=WIV (802.11 TXWI inline).
+        let dma_info: u32 = (u32::try_from(padded_len).unwrap_or(0xffff) & 0xffff) | (1 << 27);
+
+        let mut txwi = [0u8; Self::TXWI_LEN];
+        let mut flags: u16 = if frame.is_action() { 0x0010 } else { 0x0000 };
+        if !frame.no_ack {
+            flags |= 0x0001; // MT_TXWI_FLAGS_ACK
+        }
+        // PHY mode bits: OFDM (1 << 14) on 5 GHz / action; MCS encoded in bits [6:0].
+        txwi[0..2].copy_from_slice(&0x4000u16.to_le_bytes());
+        txwi[2..4].copy_from_slice(&flags.to_le_bytes());
+        let mpdu_len = u16::try_from(frame.bytes.len()).unwrap_or(u16::MAX) & 0x0fff;
+        let w2 = u32::from(mpdu_len) << 16;
+        txwi[8..12].copy_from_slice(&w2.to_le_bytes());
+
+        let total = Self::TX_DMA_INFO_LEN + padded_len + Self::TX_TRAILER_LEN;
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&dma_info.to_le_bytes());
+        out.extend_from_slice(&txwi);
+        out.extend_from_slice(&frame.bytes);
+        out.resize(total, 0);
+        out
+    }
+
+    fn decapsulate_rx(&self, usb_packet: &[u8]) -> Option<(Option<i8>, Vec<u8>)> {
+        let min_len = Self::RX_DMA_INFO_LEN + Self::RXWI_LEN;
+        if usb_packet.len() < min_len {
+            return None;
+        }
+        let dma_info = u32::from_le_bytes(usb_packet[0..4].try_into().ok()?);
+        let tag = ((dma_info >> 16) & 0xffff) as u16;
+        if tag != Self::RX_MAGIC_TAG && tag != 0 {
+            return None;
+        }
+        let rxwi = &usb_packet[4..28];
+        let w1 = u32::from_le_bytes(rxwi[4..8].try_into().ok()?);
+        let mpdu_len = ((w1 >> 16) & 0x0fff) as usize;
+        if mpdu_len < 10 || min_len + mpdu_len > usb_packet.len() {
+            return None;
+        }
+        let rssi = rxwi[8] as i8;
+        Some((Some(rssi), usb_packet[min_len..min_len + mpdu_len].to_vec()))
+    }
+}
+
+/// Qualcomm Atheros AR9271 (`ath9k_htc`) HTC + TX/RX USB framing and firmware chunker.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Ar9271Codec;
+
+impl Ar9271Codec {
+    pub const USB_ID: (u16, u16) = (0x0cf3, 0x9271);
+    pub const HTC_HEADER_LEN: usize = 8;
+    pub const TX_HDR_LEN: usize = 12;
+    pub const RX_STATUS_LEN: usize = 24;
+    pub const EP_DATA: u8 = 0x03;
+    pub const EP_MGMT: u8 = 0x02;
+    pub const FW_DOWNLOAD_REQ: u8 = 0x30;
+    pub const FW_DOWNLOAD_COMP: u8 = 0x31;
+
+    /// Builds an AR9271 RX USB packet (`HTC 8B + rx_status 24B + 802.11 MPDU`).
+    pub fn encode_rx_packet(mpdu: &[u8], rssi_dbm: i8) -> Vec<u8> {
+        let payload_len = u16::try_from(Self::RX_STATUS_LEN + mpdu.len()).unwrap_or(u16::MAX);
+        let mut htc = [0u8; Self::HTC_HEADER_LEN];
+        htc[0] = Self::EP_DATA;
+        htc[1] = 0;
+        htc[2..4].copy_from_slice(&payload_len.to_be_bytes());
+
+        let mut rx_status = [0u8; Self::RX_STATUS_LEN];
+        let rssi_rel = i16::from(rssi_dbm).saturating_sub(-95).clamp(0, 95) as u8;
+        rx_status[0] = rssi_rel;
+        let mpdu_len = u16::try_from(mpdu.len()).unwrap_or(u16::MAX);
+        rx_status[2..4].copy_from_slice(&mpdu_len.to_be_bytes());
+
+        let mut out = Vec::with_capacity(Self::HTC_HEADER_LEN + Self::RX_STATUS_LEN + mpdu.len());
+        out.extend_from_slice(&htc);
+        out.extend_from_slice(&rx_status);
+        out.extend_from_slice(mpdu);
+        out
+    }
+
+    /// Slices firmware binary into USB vendor control transfers (`0x30` chunks + `0x31` start).
+    pub fn fw_download_transfers(fw_bytes: &[u8], load_addr: u16) -> Vec<VendorCtrlTransfer> {
+        let mut transfers = Vec::new();
+        let mut offset: usize = 0;
+        for chunk in fw_bytes.chunks(4096) {
+            let addr = load_addr.wrapping_add((offset >> 8) as u16);
+            transfers.push(VendorCtrlTransfer {
+                request_type: 0x40,
+                request: Self::FW_DOWNLOAD_REQ,
+                value: addr,
+                index: 0,
+                data: chunk.to_vec(),
+            });
+            offset += chunk.len();
+        }
+        transfers.push(VendorCtrlTransfer {
+            request_type: 0x40,
+            request: Self::FW_DOWNLOAD_COMP,
+            value: load_addr,
+            index: 0,
+            data: Vec::new(),
+        });
+        transfers
+    }
+}
+
+impl RadioWire for Ar9271Codec {
+    fn name(&self) -> &'static str {
+        "ar9271-htc-usb"
+    }
+
+    fn encapsulate_tx(&self, frame: &Frame) -> Vec<u8> {
+        let payload_len = u16::try_from(Self::TX_HDR_LEN + frame.bytes.len()).unwrap_or(u16::MAX);
+        let mut htc = [0u8; Self::HTC_HEADER_LEN];
+        htc[0] = if frame.is_action() {
+            Self::EP_MGMT
+        } else {
+            Self::EP_DATA
+        };
+        htc[2..4].copy_from_slice(&payload_len.to_be_bytes());
+
+        let mut tx_hdr = [0u8; Self::TX_HDR_LEN];
+        tx_hdr[0] = 0; // node_idx
+        tx_hdr[1] = 0; // vif_idx
+        tx_hdr[2] = u8::from(frame.no_ack); // flags
+        let body_len = u16::try_from(frame.bytes.len()).unwrap_or(u16::MAX);
+        tx_hdr[4..6].copy_from_slice(&body_len.to_be_bytes());
+
+        let mut out =
+            Vec::with_capacity(Self::HTC_HEADER_LEN + Self::TX_HDR_LEN + frame.bytes.len());
+        out.extend_from_slice(&htc);
+        out.extend_from_slice(&tx_hdr);
+        out.extend_from_slice(&frame.bytes);
+        out
+    }
+
+    fn decapsulate_rx(&self, usb_packet: &[u8]) -> Option<(Option<i8>, Vec<u8>)> {
+        let min_len = Self::HTC_HEADER_LEN + Self::RX_STATUS_LEN;
+        if usb_packet.len() < min_len {
+            return None;
+        }
+        let ep = usb_packet[0];
+        if ep != Self::EP_DATA && ep != Self::EP_MGMT {
+            return None;
+        }
+        let htc_payload_len = u16::from_be_bytes(usb_packet[2..4].try_into().ok()?) as usize;
+        if htc_payload_len < Self::RX_STATUS_LEN
+            || Self::HTC_HEADER_LEN + htc_payload_len > usb_packet.len()
+        {
+            return None;
+        }
+        let rx_status = &usb_packet[Self::HTC_HEADER_LEN..min_len];
+        let rssi_dbm = (-95i16 + i16::from(rx_status[0])).clamp(-127, 0) as i8;
+        let mpdu_len = u16::from_be_bytes(rx_status[2..4].try_into().ok()?) as usize;
+        if mpdu_len < 10 || min_len + mpdu_len > usb_packet.len() {
+            return None;
+        }
+        Some((
+            Some(rssi_dbm),
+            usb_packet[min_len..min_len + mpdu_len].to_vec(),
+        ))
+    }
+}
+
+#[cfg(feature = "usb")]
+pub mod nusb_transport {
+    //! Pure-Rust `nusb` bulk/control transport handle for detected AR9271 / MT7612U dongles.
+
+    use std::io;
+    use std::time::Duration;
+
+    use nusb::MaybeFuture;
+    use nusb::descriptors::TransferType;
+    use nusb::transfer::{Buffer, Bulk, ControlOut, ControlType, Direction, In, Out, Recipient};
+
+    use crate::air::usb::{DetectedDongle, SupportedDongle};
+
+    /// Open `nusb` USB device handle with discovered bulk IN/OUT endpoints.
+    pub struct UsbRadioHandle {
+        pub kind: SupportedDongle,
+        pub interface_number: u8,
+        pub bulk_out_ep: u8,
+        pub bulk_in_ep: u8,
+        pub in_max_packet: usize,
+        interface: nusb::Interface,
+    }
+
+    impl UsbRadioHandle {
+        /// Opens the USB device matching `dongle` (`bus_id` + `device_address`), claims its
+        /// primary interface, and locates its first Bulk IN and Bulk OUT endpoints.
+        pub fn open(dongle: &DetectedDongle) -> io::Result<Self> {
+            let info = nusb::list_devices()
+                .wait()
+                .map_err(io::Error::other)?
+                .find(|d| {
+                    d.vendor_id() == dongle.vendor_id
+                        && d.product_id() == dongle.product_id
+                        && d.bus_id() == dongle.bus_id
+                        && d.device_address() == dongle.device_address
+                })
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("USB device {} not found", dongle.kind.name()),
+                    )
+                })?;
+
+            let device = info.open().wait().map_err(io::Error::other)?;
+            let cfg = device.active_configuration().map_err(io::Error::other)?;
+
+            let mut chosen: Option<(u8, u8, u8, usize)> = None;
+            for group in cfg.interfaces() {
+                for alt in group.alt_settings() {
+                    let mut bulk_out = None;
+                    let mut bulk_in = None;
+                    let mut in_mps = 512usize;
+                    for ep in alt.endpoints() {
+                        if ep.transfer_type() == TransferType::Bulk {
+                            match ep.direction() {
+                                Direction::Out => {
+                                    bulk_out.get_or_insert(ep.address());
+                                }
+                                Direction::In => {
+                                    if bulk_in.is_none() {
+                                        bulk_in = Some(ep.address());
+                                        in_mps = ep.max_packet_size().max(64);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let (Some(out_ep), Some(in_ep)) = (bulk_out, bulk_in) {
+                        chosen = Some((alt.interface_number(), out_ep, in_ep, in_mps));
+                        break;
+                    }
+                }
+                if chosen.is_some() {
+                    break;
+                }
+            }
+
+            let (interface_number, bulk_out_ep, bulk_in_ep, in_max_packet) =
+                chosen.ok_or_else(|| {
+                    io::Error::other("USB device exposes no Bulk IN/OUT endpoint pair")
+                })?;
+
+            let interface = device
+                .claim_interface(interface_number)
+                .wait()
+                .map_err(io::Error::other)?;
+
+            Ok(Self {
+                kind: dongle.kind,
+                interface_number,
+                bulk_out_ep,
+                bulk_in_ep,
+                in_max_packet,
+                interface,
+            })
+        }
+
+        /// Issues a synchronous vendor OUT control transfer.
+        pub fn control_out(
+            &self,
+            transfer: &super::VendorCtrlTransfer,
+            timeout: Duration,
+        ) -> io::Result<()> {
+            self.interface
+                .control_out(
+                    ControlOut {
+                        control_type: ControlType::Vendor,
+                        recipient: Recipient::Device,
+                        request: transfer.request,
+                        value: transfer.value,
+                        index: transfer.index,
+                        data: &transfer.data,
+                    },
+                    timeout,
+                )
+                .wait()
+                .map_err(io::Error::other)?;
+            Ok(())
+        }
+
+        /// Sends a USB bulk OUT buffer.
+        pub fn send_bulk(&self, data: &[u8], timeout: Duration) -> io::Result<()> {
+            let mut ep = self
+                .interface
+                .endpoint::<Bulk, Out>(self.bulk_out_ep)
+                .map_err(io::Error::other)?;
+            ep.transfer_blocking(data.to_vec().into(), timeout)
+                .into_result()
+                .map_err(io::Error::other)?;
+            Ok(())
+        }
+
+        /// Reads up to `min_bytes` (rounded up to `in_max_packet`) from Bulk IN.
+        pub fn recv_bulk(&self, min_bytes: usize, timeout: Duration) -> io::Result<Vec<u8>> {
+            let mut ep = self
+                .interface
+                .endpoint::<Bulk, In>(self.bulk_in_ep)
+                .map_err(io::Error::other)?;
+            let aligned = min_bytes.max(1).div_ceil(self.in_max_packet) * self.in_max_packet;
+            let buf = ep
+                .transfer_blocking(Buffer::new(aligned), timeout)
+                .into_result()
+                .map_err(io::Error::other)?;
+            Ok(buf.into_vec())
+        }
+    }
+}

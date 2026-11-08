@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use owly_airdrop::driver::tls::Identity;
 use owly_airdrop::proto::archive::compress::Compressor;
 use owly_airdrop::proto::mdns::{
-    Announcer, BrowseEvent, Browser, Burst, Found, MDNS_GROUP, MDNS_PORT, Message,
-    SUPPORTS_DVZIP, SUPPORTS_MIXED_TYPES, SUPPORTS_PIPELINING, Service,
+    Announcer, BrowseEvent, Browser, Burst, Found, MDNS_GROUP, MDNS_PORT, Message, SUPPORTS_DVZIP,
+    SUPPORTS_MIXED_TYPES, SUPPORTS_PIPELINING, Service,
 };
 use owly_airdrop::proto::messages::{AskRequest, DiscoverRequest, Offer};
 use owly_airdrop::proto::receiver::{
@@ -58,11 +58,25 @@ pub fn default_awdl_config(addr: MacAddr, name: &str, channel: Channel) -> AwdlC
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserspaceReceiveEvent {
     Discovered(DiscoverRequest),
-    Ask { id: u64, request: AskRequest },
-    AskWithdrawn { id: u64 },
-    Urls { id: u64, urls: Vec<String> },
-    ReceivedFiles { id: u64, files: Vec<(String, Vec<u8>)> },
-    Failed { id: u64, reason: String },
+    Ask {
+        id: u64,
+        request: AskRequest,
+    },
+    AskWithdrawn {
+        id: u64,
+    },
+    Urls {
+        id: u64,
+        urls: Vec<String>,
+    },
+    ReceivedFiles {
+        id: u64,
+        files: Vec<(String, Vec<u8>)>,
+    },
+    Failed {
+        id: u64,
+        reason: String,
+    },
 }
 
 struct ReceiverState {
@@ -289,19 +303,18 @@ impl UserspaceNode {
     }
 
     /// Opens a TLS connection to `addr:port` and posts `/Discover`.
-    pub fn start_discover(
-        &mut self,
-        addr: Ipv6Addr,
-        port: u16,
-        now_us: u64,
-    ) -> Result<(), String> {
+    pub fn start_discover(&mut self, addr: Ipv6Addr, port: u16, now_us: u64) -> Result<(), String> {
         if self.discover_task.is_some() {
             return Err("discover already in progress".into());
         }
         let local_port = self.alloc_ephemeral_port();
         let mut sock = Self::new_tcp_socket();
-        sock.connect(self.iface.context(), (IpAddress::Ipv6(addr), port), local_port)
-            .map_err(|e| format!("tcp connect: {e:?}"))?;
+        sock.connect(
+            self.iface.context(),
+            (IpAddress::Ipv6(addr), port),
+            local_port,
+        )
+        .map_err(|e| format!("tcp connect: {e:?}"))?;
         let handle = self.sockets.add(sock);
         let tls = UserspaceTls::client().map_err(|e| e.to_string())?;
         self.discover_result = None;
@@ -380,8 +393,12 @@ impl UserspaceNode {
 
         let local_port = self.alloc_ephemeral_port();
         let mut sock = Self::new_tcp_socket();
-        sock.connect(self.iface.context(), (IpAddress::Ipv6(addr), port), local_port)
-            .map_err(|e| format!("tcp connect: {e:?}"))?;
+        sock.connect(
+            self.iface.context(),
+            (IpAddress::Ipv6(addr), port),
+            local_port,
+        )
+        .map_err(|e| format!("tcp connect: {e:?}"))?;
         let handle = self.sockets.add(sock);
         let tls = UserspaceTls::client().map_err(|e| e.to_string())?;
         self.transfer_outcome = None;
@@ -494,7 +511,8 @@ impl UserspaceNode {
                 while let Some(ev) = browser.poll_event() {
                     match &ev {
                         BrowseEvent::Found(found) => {
-                            self.discovered.insert(found.instance.clone(), found.clone());
+                            self.discovered
+                                .insert(found.instance.clone(), found.clone());
                         }
                         BrowseEvent::Lost(id) => {
                             self.discovered.remove(id);
@@ -524,7 +542,8 @@ impl UserspaceNode {
             while let Some(ev) = browser.poll_event() {
                 match &ev {
                     BrowseEvent::Found(found) => {
-                        self.discovered.insert(found.instance.clone(), found.clone());
+                        self.discovered
+                            .insert(found.instance.clone(), found.clone());
                     }
                     BrowseEvent::Lost(id) => {
                         self.discovered.remove(id);
@@ -555,7 +574,10 @@ impl UserspaceNode {
         if let Some(listen_handle) = rx_state.listen_handle {
             let state = self.sockets.get::<tcp::Socket>(listen_handle).state();
             if state != tcp::State::Listen {
-                rx_state.listen_handle = Some(Self::alloc_listener(&mut self.sockets, rx_state.listen_port));
+                rx_state.listen_handle = Some(Self::alloc_listener(
+                    &mut self.sockets,
+                    rx_state.listen_port,
+                ));
                 if let Ok(tls) = UserspaceTls::server(&rx_state.identity) {
                     let conn_id = rx_state.next_conn_id;
                     rx_state.next_conn_id = rx_state.next_conn_id.saturating_add(1);
@@ -606,8 +628,9 @@ impl UserspaceNode {
                 match ev {
                     ReceiverProtoEvent::Transmit(bytes) => conn.tls.queue_write(&bytes),
                     ReceiverProtoEvent::SetTimer(after) => {
-                        conn.timer_deadline_us =
-                            after.map(|d| now_us.saturating_add(u64::try_from(d.as_micros()).unwrap_or(u64::MAX)));
+                        conn.timer_deadline_us = after.map(|d| {
+                            now_us.saturating_add(u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+                        });
                     }
                     ReceiverProtoEvent::Discovered(req) => {
                         rx_state
@@ -650,10 +673,9 @@ impl UserspaceNode {
                     }
                     ReceiverProtoEvent::UploadComplete => {
                         let files = std::mem::take(&mut conn.staging_files);
-                        rx_state.events.push_back(UserspaceReceiveEvent::ReceivedFiles {
-                            id: conn_id,
-                            files,
-                        });
+                        rx_state
+                            .events
+                            .push_back(UserspaceReceiveEvent::ReceivedFiles { id: conn_id, files });
                         conn.proto.finish_upload(Ok(()));
                     }
                     ReceiverProtoEvent::UploadFailed(reason) => {
@@ -763,8 +785,11 @@ impl UserspaceNode {
                     match action {
                         SenderAction::Transmit(bytes) => task.tls.queue_write(&bytes),
                         SenderAction::SetTimer(after) => {
-                            task.timer_deadline_us = after
-                                .map(|d| now_us.saturating_add(u64::try_from(d.as_micros()).unwrap_or(u64::MAX)));
+                            task.timer_deadline_us = after.map(|d| {
+                                now_us.saturating_add(
+                                    u64::try_from(d.as_micros()).unwrap_or(u64::MAX),
+                                )
+                            });
                         }
                         SenderAction::Accepted => {}
                         SenderAction::SendUpload(head) => {
@@ -781,9 +806,11 @@ impl UserspaceNode {
             }
 
             if task.streaming_upload {
-                while task.upload_offset < task.upload_bytes.len() && task.tls.tx_queued_len() < 32768
+                while task.upload_offset < task.upload_bytes.len()
+                    && task.tls.tx_queued_len() < 32768
                 {
-                    let end = (task.upload_offset + UPLOAD_CHUNK_BYTES).min(task.upload_bytes.len());
+                    let end =
+                        (task.upload_offset + UPLOAD_CHUNK_BYTES).min(task.upload_bytes.len());
                     task.tls
                         .queue_write(&task.upload_bytes[task.upload_offset..end]);
                     task.upload_offset = end;
