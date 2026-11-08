@@ -47,7 +47,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let mut air = rt.block_on(UdpRadiotapAir::bind(bind, peer))?;
+    rt.block_on(async_main(
+        role,
+        bind,
+        peer,
+        channel,
+        file_path,
+        out_dir,
+        pcap_path,
+        timeout_secs,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn async_main(
+    role: String,
+    bind: SocketAddr,
+    peer: SocketAddr,
+    channel: Channel,
+    file_path: Option<PathBuf>,
+    mut out_dir: Option<PathBuf>,
+    pcap_path: Option<PathBuf>,
+    timeout_secs: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let channel_num = channel.0;
+    let mut air = UdpRadiotapAir::bind(bind, peer).await?;
 
     let mut pcap = match pcap_path {
         Some(ref p) => Some(PcapWriter::new(std::fs::File::create(p)?)?),
@@ -186,7 +210,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        std::thread::sleep(Duration::from_millis(2));
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
 
     if let Some(mut pw) = pcap {
