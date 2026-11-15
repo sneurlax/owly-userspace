@@ -156,6 +156,24 @@ fn full_7_layer_file_transfer_gzip_and_dvzip() {
 }
 
 #[test]
+fn large_incompressible_upload_drains_tls_deframer() {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut data = vec![0u8; 128 * 1024];
+    for b in &mut data {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        *b = (z ^ (z >> 31)) as u8;
+    }
+    let payload = vec![("random_128k.bin".to_string(), data)];
+    let (outcome, received, _) =
+        run_transfer_over_sim(RECEIVER_FLAGS | SUPPORTS_DVZIP, None, true, payload.clone());
+    assert_eq!(outcome, Outcome::Delivered);
+    assert_eq!(received, payload);
+}
+
+#[test]
 fn interactive_decline_and_url_share() {
     let payload = vec![("secret.txt".to_string(), b"do not save".to_vec())];
     let (outcome_declined, rx_files, _) =

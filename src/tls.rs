@@ -88,7 +88,10 @@ impl UserspaceTls {
 
     /// Drives one non-blocking TLS/TCP exchange step.
     pub fn pump(&mut self, sock: &mut TcpSocket<'_>) -> Result<(), String> {
-        // 1. Ingest encrypted TLS records from the smoltcp RX buffer.
+        // 1. Ingest encrypted TLS records from the smoltcp RX buffer, processing
+        // and draining plaintext on each chunk so rustls's deframer and plaintext
+        // queues never hit their fixed capacity limits under multi-record bursts.
+        let mut drained = false;
         while sock.can_recv() {
             let mut read_res: Result<usize, String> = Ok(0);
             let consumed = sock
@@ -107,38 +110,16 @@ impl UserspaceTls {
                 })
                 .unwrap_or(0);
             read_res?;
+            self.drain_processed()?;
+            drained = true;
             if consumed == 0 {
                 break;
             }
         }
-
-        // 2. Process TLS handshake / application records.
-        let io_state = self
-            .process_new_packets()
-            .map_err(|e| format!("tls process: {e}"))?;
-
-        if io_state.plaintext_bytes_to_read() > 0 {
-            let mut buf = [0u8; 4096];
-            loop {
-                match self.read_plaintext(&mut buf) {
-                    Ok(0) => {
-                        self.peer_eof = true;
-                        break;
-                    }
-                    Ok(n) => self.rx_plain.extend_from_slice(&buf[..n]),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                        self.peer_eof = true;
-                        break;
-                    }
-                    Err(e) => return Err(format!("tls plaintext read: {e}")),
-                }
-            }
+        if !drained {
+            self.drain_processed()?;
         }
 
-        if io_state.peer_has_closed() {
-            self.peer_eof = true;
-        }
         if matches!(
             sock.state(),
             tcp::State::CloseWait | tcp::State::Closed | tcp::State::TimeWait | tcp::State::LastAck
@@ -195,6 +176,36 @@ impl UserspaceTls {
             self.tcp_closed = true;
         }
 
+        Ok(())
+    }
+
+    fn drain_processed(&mut self) -> Result<(), String> {
+        let io_state = self
+            .process_new_packets()
+            .map_err(|e| format!("tls process: {e}"))?;
+
+        if io_state.plaintext_bytes_to_read() > 0 {
+            let mut buf = [0u8; 4096];
+            loop {
+                match self.read_plaintext(&mut buf) {
+                    Ok(0) => {
+                        self.peer_eof = true;
+                        break;
+                    }
+                    Ok(n) => self.rx_plain.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                        self.peer_eof = true;
+                        break;
+                    }
+                    Err(e) => return Err(format!("tls plaintext read: {e}")),
+                }
+            }
+        }
+
+        if io_state.peer_has_closed() {
+            self.peer_eof = true;
+        }
         Ok(())
     }
 
