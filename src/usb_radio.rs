@@ -114,6 +114,117 @@ pub trait RadioWire {
     fn decapsulate_rx(&self, usb_packet: &[u8]) -> Option<(Option<i8>, Vec<u8>)>;
 }
 
+/// Clean-room parsed MediaTek `mt7662u_rom_patch.bin` header (30 B) + patch payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mt7612uRomPatch {
+    pub build_time: String,
+    pub platform: String,
+    pub hw_sw_ver: u32,
+    pub patch_ver: u32,
+    pub checksum: u16,
+    pub payload: Vec<u8>,
+}
+
+impl Mt7612uRomPatch {
+    /// Parses a decompressed `mt7662u_rom_patch.bin` image.
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() <= Mt7612uCodec::PATCH_HEADER_LEN {
+            return Err(format!(
+                "mt7662u ROM patch too short: {} bytes (need > {})",
+                bytes.len(),
+                Mt7612uCodec::PATCH_HEADER_LEN
+            ));
+        }
+        let build_time = trim_ascii_field(&bytes[0..16]);
+        let platform = trim_ascii_field(&bytes[16..20]);
+        if platform.is_empty() {
+            return Err("mt7662u ROM patch header missing platform tag".to_string());
+        }
+        let hw_sw_ver = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+        let patch_ver = u32::from_be_bytes(bytes[24..28].try_into().unwrap());
+        let checksum = u16::from_be_bytes(bytes[28..30].try_into().unwrap());
+        Ok(Self {
+            build_time,
+            platform,
+            hw_sw_ver,
+            patch_ver,
+            checksum,
+            payload: bytes[Mt7612uCodec::PATCH_HEADER_LEN..].to_vec(),
+        })
+    }
+}
+
+/// Clean-room parsed MediaTek `mt7662u.bin` header (32 B) + ILM/DLM segments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mt7612uFirmware {
+    pub ilm_len: u32,
+    pub dlm_len: u32,
+    pub build_ver: u16,
+    pub fw_ver: u16,
+    pub build_time: String,
+    pub ilm: Vec<u8>,
+    pub dlm: Vec<u8>,
+}
+
+impl Mt7612uFirmware {
+    /// Parses a decompressed `mt7662u.bin` MCU firmware image.
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < Mt7612uCodec::FW_HEADER_LEN {
+            return Err(format!(
+                "mt7662u firmware too short: {} bytes (need >= {})",
+                bytes.len(),
+                Mt7612uCodec::FW_HEADER_LEN
+            ));
+        }
+        let ilm_len = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let dlm_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let build_ver = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
+        let fw_ver = u16::from_le_bytes(bytes[10..12].try_into().unwrap());
+        let build_time = trim_ascii_field(&bytes[16..32]);
+
+        let expected = Mt7612uCodec::FW_HEADER_LEN
+            .checked_add(ilm_len as usize)
+            .and_then(|v| v.checked_add(dlm_len as usize))
+            .ok_or_else(|| "mt7662u firmware header lengths overflow".to_string())?;
+        if expected != bytes.len() {
+            return Err(format!(
+                "mt7662u firmware length mismatch: header declares {expected} bytes ({ilm_len} ILM + {dlm_len} DLM + {}), got {}",
+                Mt7612uCodec::FW_HEADER_LEN,
+                bytes.len()
+            ));
+        }
+
+        let ilm_end = Mt7612uCodec::FW_HEADER_LEN + ilm_len as usize;
+        Ok(Self {
+            ilm_len,
+            dlm_len,
+            build_ver,
+            fw_ver,
+            build_time,
+            ilm: bytes[Mt7612uCodec::FW_HEADER_LEN..ilm_end].to_vec(),
+            dlm: bytes[ilm_end..].to_vec(),
+        })
+    }
+}
+
+/// One DMA-addressed firmware upload chunk for MT7612U EP `0x08` + FCE DMA registers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mt7612uFwChunk {
+    pub dma_addr: u32,
+    pub dma_len: u32,
+    /// `MT_VEND_WRITE_FCE` writes one 16-bit half through `wValue`, so a
+    /// 32-bit FCE register write is two control transfers.
+    pub addr_ctrl: [VendorCtrlTransfer; 2],
+    pub len_ctrl: [VendorCtrlTransfer; 2],
+    pub bulk_frame: Vec<u8>,
+}
+
+fn trim_ascii_field(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    text.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace())
+        .to_string()
+}
+
 /// MediaTek MT7612U (`mt76x2u`) USB bulk TXWI/RXWI and vendor-control framing.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Mt7612uCodec;
@@ -132,9 +243,57 @@ impl Mt7612uCodec {
     pub const RXWI_LEN: usize = 24;
 
     pub const VEND_DEV_MODE: u8 = 0x01;
-    pub const VEND_MULTI_WRITE: u8 = 0x02;
-    pub const VEND_READ_CFG: u8 = 0x43;
+    pub const VEND_WRITE: u8 = 0x02;
+    pub const VEND_POWER_ON: u8 = 0x04;
+    pub const VEND_MULTI_WRITE: u8 = 0x06;
+    pub const VEND_MULTI_READ: u8 = 0x07;
+    pub const VEND_READ_EEPROM: u8 = 0x09;
+    pub const VEND_WRITE_FCE: u8 = 0x42;
     pub const VEND_WRITE_CFG: u8 = 0x46;
+    pub const VEND_READ_CFG: u8 = 0x47;
+    pub const VEND_READ_EXT: u8 = 0x63;
+    pub const VEND_WRITE_EXT: u8 = 0x66;
+    pub const VEND_FEATURE_SET: u8 = 0x91;
+
+    pub const REG_ASIC_VERSION: u32 = 0x0000;
+    pub const REG_FCE_DMA_ADDR: u32 = 0x0230;
+    pub const REG_FCE_DMA_LEN: u32 = 0x0234;
+    pub const REG_USB_DMA_CFG: u32 = 0x0238;
+    pub const REG_TX_CPU_FROM_FCE_CPU_DESC_IDX: u32 = 0x09a8;
+    pub const REG_MCU_CLOCK_CTL: u32 = 0x0708;
+    pub const REG_MCU_COM_REG0: u32 = 0x0730;
+    pub const REG_FCE_L2_STUFF: u32 = 0x080c;
+    pub const REG_MAC_SYS_CTRL: u32 = 0x1004;
+    pub const REG_MAC_ADDR_DW0: u32 = 0x1008;
+    pub const REG_MAC_ADDR_DW1: u32 = 0x100c;
+    pub const REG_RX_FILTR_CFG: u32 = 0x1400;
+
+    pub const USB_DMA_CFG_TX_BULK_EN: u32 = 1 << 23;
+    pub const USB_DMA_CFG_RX_BULK_EN: u32 = 1 << 22;
+    pub const USB_DMA_CFG_RX_DROP_OR_PAD: u32 = 1 << 25;
+
+    pub const MAC_SYS_CTRL_RESET_CSR: u32 = 1 << 0;
+    pub const MAC_SYS_CTRL_RESET_BBP: u32 = 1 << 1;
+    pub const MAC_SYS_CTRL_ENABLE_TX: u32 = 1 << 2;
+    pub const MAC_SYS_CTRL_ENABLE_RX: u32 = 1 << 3;
+
+    pub const MCU_MSG_TYPE_CMD: u32 = 1 << 30;
+    pub const MCU_MSG_PORT_CPU_TX: u32 = 0 << 27;
+
+    pub const VEND_DEV_MODE_RESET: u16 = 0x01;
+    pub const VEND_DEV_MODE_RESET_IVB: u16 = 0x12;
+
+    pub const PATCH_HEADER_LEN: usize = 30;
+    pub const FW_HEADER_LEN: usize = 32;
+    pub const PATCH_LOAD_ADDR: u32 = 0x0009_0000;
+    pub const FW_ILM_LOAD_ADDR: u32 = 0x0008_0000;
+    pub const FW_DLM_LOAD_ADDR: u32 = 0x0011_0800;
+    /// The ROM-patch USB buffer is 2048 bytes including the 8-byte DMA
+    /// header/trailer.
+    pub const ROM_PATCH_MAX_CHUNK_LEN: usize = 2048 - 8;
+    /// The firmware USB buffer is 0x3900 bytes including the 8-byte DMA
+    /// header/trailer.
+    pub const FW_MAX_CHUNK_LEN: usize = 0x3900 - 8;
 
     pub const EP_OUT_TX_DATA: u8 = 0x04;
     pub const EP_OUT_INBAND_CMD: u8 = 0x08;
@@ -164,8 +323,30 @@ impl Mt7612uCodec {
         out
     }
 
-    /// Reads a 32-bit MAC/BBP register (`MT_VEND_READ_CFG`).
+    /// Reads a 32-bit MAC/BBP register (`MT_VEND_MULTI_READ`, `0x07`).
     pub fn vendor_read_reg(addr: u32) -> VendorCtrlTransfer {
+        VendorCtrlTransfer {
+            request_type: 0xc0,
+            request: Self::VEND_MULTI_READ,
+            value: (addr >> 16) as u16,
+            index: addr as u16,
+            data: vec![0u8; 4],
+        }
+    }
+
+    /// Writes a 32-bit MAC/BBP register (`MT_VEND_MULTI_WRITE`, `0x06`).
+    pub fn vendor_write_reg(addr: u32, val: u32) -> VendorCtrlTransfer {
+        VendorCtrlTransfer {
+            request_type: 0x40,
+            request: Self::VEND_MULTI_WRITE,
+            value: (addr >> 16) as u16,
+            index: addr as u16,
+            data: val.to_le_bytes().to_vec(),
+        }
+    }
+
+    /// Reads a 32-bit configuration register (`MT_VEND_READ_CFG`, `0x47`).
+    pub fn vendor_read_cfg(addr: u32) -> VendorCtrlTransfer {
         VendorCtrlTransfer {
             request_type: 0xc0,
             request: Self::VEND_READ_CFG,
@@ -175,8 +356,8 @@ impl Mt7612uCodec {
         }
     }
 
-    /// Writes a 32-bit MAC/BBP register (`MT_VEND_WRITE_CFG`).
-    pub fn vendor_write_reg(addr: u32, val: u32) -> VendorCtrlTransfer {
+    /// Writes a 32-bit configuration register (`MT_VEND_WRITE_CFG`, `0x46`).
+    pub fn vendor_write_cfg(addr: u32, val: u32) -> VendorCtrlTransfer {
         VendorCtrlTransfer {
             request_type: 0x40,
             request: Self::VEND_WRITE_CFG,
@@ -186,19 +367,131 @@ impl Mt7612uCodec {
         }
     }
 
+    /// Writes a 32-bit Flow Control Engine register (`MT_VEND_WRITE_FCE`,
+    /// `0x42`) as the two 16-bit, zero-length control requests the device
+    /// expects.
+    pub fn vendor_write_fce(addr: u32, val: u32) -> [VendorCtrlTransfer; 2] {
+        [
+            VendorCtrlTransfer {
+                request_type: 0x40,
+                request: Self::VEND_WRITE_FCE,
+                value: val as u16,
+                index: addr as u16,
+                data: Vec::new(),
+            },
+            VendorCtrlTransfer {
+                request_type: 0x40,
+                request: Self::VEND_WRITE_FCE,
+                value: (val >> 16) as u16,
+                index: addr.wrapping_add(2) as u16,
+                data: Vec::new(),
+            },
+        ]
+    }
+
+    /// Issues `MT_VEND_DEV_MODE` (`0x01`) mode/reset control transfer.
+    pub fn vendor_dev_mode(mode: u16) -> VendorCtrlTransfer {
+        VendorCtrlTransfer {
+            request_type: 0x40,
+            request: Self::VEND_DEV_MODE,
+            value: mode,
+            index: 0,
+            data: Vec::new(),
+        }
+    }
+
+    /// Encodes an inband MCU command buffer for Bulk OUT EP `0x08`.
+    pub fn encode_mcu_cmd(cmd: u8, seq: u8, payload: &[u8]) -> Vec<u8> {
+        let padded_len = (payload.len() + 3) & !3;
+        let tx_info = Self::MCU_MSG_TYPE_CMD
+            | Self::MCU_MSG_PORT_CPU_TX
+            | (u32::from(cmd & 0x1f) << 20)
+            | (u32::from(seq & 0x0f) << 16)
+            | (u32::try_from(padded_len).unwrap_or(0xffff) & 0xffff);
+        let mut out = Vec::with_capacity(4 + padded_len + 4);
+        out.extend_from_slice(&tx_info.to_le_bytes());
+        out.extend_from_slice(payload);
+        out.resize(4 + padded_len + 4, 0);
+        out
+    }
+
+    /// Splits a firmware payload section into FCE DMA ctrl + EP `0x08` bulk upload chunks.
+    pub fn fw_upload_chunks(
+        base_addr: u32,
+        payload: &[u8],
+        max_chunk: usize,
+    ) -> Vec<Mt7612uFwChunk> {
+        let chunk_limit = max_chunk.max(1);
+        let mut chunks = Vec::new();
+        let mut offset = 0usize;
+        for part in payload.chunks(chunk_limit) {
+            let dma_addr = base_addr.wrapping_add(u32::try_from(offset).unwrap_or(u32::MAX));
+            let dma_len = u32::try_from(part.len()).unwrap_or(u32::MAX);
+            let padded_len = (part.len() + 3) & !3;
+            // The DMA header carries the unpadded payload length. The FCE
+            // register below carries the rounded transfer length.
+            let tx_info = Self::MCU_MSG_TYPE_CMD
+                | Self::MCU_MSG_PORT_CPU_TX
+                | (u32::try_from(part.len()).unwrap_or(0xffff) & 0xffff);
+            let mut bulk_frame = Vec::with_capacity(4 + padded_len + 4);
+            bulk_frame.extend_from_slice(&tx_info.to_le_bytes());
+            bulk_frame.extend_from_slice(part);
+            bulk_frame.resize(4 + padded_len + 4, 0);
+
+            chunks.push(Mt7612uFwChunk {
+                dma_addr,
+                dma_len,
+                addr_ctrl: Self::vendor_write_fce(Self::REG_FCE_DMA_ADDR, dma_addr),
+                len_ctrl: Self::vendor_write_fce(
+                    Self::REG_FCE_DMA_LEN,
+                    (u32::try_from(padded_len).unwrap_or(u32::MAX)) << 16,
+                ),
+                bulk_frame,
+            });
+            offset += part.len();
+        }
+        chunks
+    }
+
     /// Generates clean-room register configuration transfers for an AWDL 20 MHz channel.
     pub fn channel_config_transfers(channel: Channel) -> Result<Vec<VendorCtrlTransfer>, String> {
-        let freq_mhz: u32 = match channel.0 {
-            1..=13 => 2407 + u32::from(channel.0) * 5,
-            36..=165 => 5000 + u32::from(channel.0) * 5,
+        let (freq_mhz, band_bit): (u32, u32) = match channel.0 {
+            1..=13 => (2407 + u32::from(channel.0) * 5, 0),
+            36..=165 => (5000 + u32::from(channel.0) * 5, 1),
             other => return Err(format!("unsupported MT7612U channel {other}")),
         };
-        let band_bit = if channel.0 >= 36 { 1u32 } else { 0u32 };
         Ok(vec![
-            Self::vendor_write_reg(0x0200, freq_mhz),
-            Self::vendor_write_reg(0x0204, band_bit),
-            Self::vendor_write_reg(0x1400, 0x0000_000f), // promiscuous monitor + control RX filter
+            Self::vendor_write_cfg(0x0200, freq_mhz),
+            Self::vendor_write_cfg(0x0204, band_bit),
+            Self::vendor_write_reg(Self::REG_RX_FILTR_CFG, 0x0000_000f),
         ])
+    }
+
+    /// Builds active-monitor initialization transfers (MAC address, USB DMA, RX filter, TX/RX enable, channel).
+    pub fn active_monitor_init_transfers(
+        mac: [u8; 6],
+        channel: Channel,
+    ) -> Result<Vec<VendorCtrlTransfer>, String> {
+        let mut transfers = Self::channel_config_transfers(channel)?;
+        let dw0 = u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]);
+        let dw1 = u32::from_le_bytes([mac[4], mac[5], 0xff, 0x00]);
+        let mut init = vec![
+            Self::vendor_write_reg(Self::REG_MAC_ADDR_DW0, dw0),
+            Self::vendor_write_reg(Self::REG_MAC_ADDR_DW1, dw1),
+            Self::vendor_write_reg(
+                Self::REG_USB_DMA_CFG,
+                Self::USB_DMA_CFG_TX_BULK_EN
+                    | Self::USB_DMA_CFG_RX_BULK_EN
+                    | Self::USB_DMA_CFG_RX_DROP_OR_PAD,
+            ),
+            Self::vendor_write_reg(Self::REG_FCE_L2_STUFF, 0x0000_0001),
+            Self::vendor_write_reg(
+                Self::REG_MAC_SYS_CTRL,
+                Self::MAC_SYS_CTRL_ENABLE_TX | Self::MAC_SYS_CTRL_ENABLE_RX,
+            ),
+        ];
+        init.append(&mut transfers);
+        Ok(init)
     }
 }
 
@@ -385,7 +678,7 @@ pub mod nusb_transport {
 
     use nusb::MaybeFuture;
     use nusb::descriptors::TransferType;
-    use nusb::transfer::{Buffer, Bulk, ControlOut, ControlType, In, Out, Recipient};
+    use nusb::transfer::{Buffer, Bulk, ControlIn, ControlOut, ControlType, In, Out, Recipient};
 
     use crate::air::usb::{DetectedDongle, SupportedDongle};
 
@@ -492,6 +785,115 @@ pub mod nusb_transport {
                 )
                 .wait()
                 .map_err(io::Error::other)?;
+            Ok(())
+        }
+
+        /// Issues a synchronous vendor IN control transfer.
+        pub fn control_in(
+            &self,
+            transfer: &super::VendorCtrlTransfer,
+            timeout: Duration,
+        ) -> io::Result<Vec<u8>> {
+            let len = transfer.data.len().clamp(1, u16::MAX as usize) as u16;
+            self.interface
+                .control_in(
+                    ControlIn {
+                        control_type: ControlType::Vendor,
+                        recipient: Recipient::Device,
+                        request: transfer.request,
+                        value: transfer.value,
+                        index: transfer.index,
+                        length: len,
+                    },
+                    timeout,
+                )
+                .wait()
+                .map_err(io::Error::other)
+        }
+
+        /// Reads a 32-bit little-endian MAC/BBP register (`VEND_MULTI_READ`).
+        pub fn read_reg_u32(&self, addr: u32, timeout: Duration) -> io::Result<u32> {
+            let bytes = self.control_in(&super::Mt7612uCodec::vendor_read_reg(addr), timeout)?;
+            let raw: [u8; 4] = bytes.try_into().map_err(|v: Vec<u8>| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("expected 4-byte register read, got {}", v.len()),
+                )
+            })?;
+            Ok(u32::from_le_bytes(raw))
+        }
+
+        /// Writes a 32-bit little-endian MAC/BBP register (`VEND_MULTI_WRITE`).
+        pub fn write_reg_u32(&self, addr: u32, val: u32, timeout: Duration) -> io::Result<()> {
+            self.control_out(&super::Mt7612uCodec::vendor_write_reg(addr, val), timeout)
+        }
+
+        fn upload_mt7612u_chunk(
+            &self,
+            chunk: &super::Mt7612uFwChunk,
+            timeout: Duration,
+        ) -> io::Result<()> {
+            for transfer in &chunk.addr_ctrl {
+                self.control_out(transfer, timeout)?;
+            }
+            for transfer in &chunk.len_ctrl {
+                self.control_out(transfer, timeout)?;
+            }
+            self.send_cmd(&chunk.bulk_frame, timeout)?;
+
+            // The FCE consumes one descriptor per upload. Without advancing
+            // this index the first chunk succeeds but subsequent chunks
+            // overwrite a descriptor the device has already consumed.
+            let idx = self.read_reg_u32(
+                super::Mt7612uCodec::REG_TX_CPU_FROM_FCE_CPU_DESC_IDX,
+                timeout,
+            )?;
+            self.write_reg_u32(
+                super::Mt7612uCodec::REG_TX_CPU_FROM_FCE_CPU_DESC_IDX,
+                idx.wrapping_add(1),
+                timeout,
+            )?;
+            std::thread::sleep(Duration::from_millis(5));
+            Ok(())
+        }
+
+        /// Uploads `patch` (`mt7662u_rom_patch.bin`) and `fw`
+        /// (`mt7662u.bin`) over EP `0x08` + FCE DMA.
+        ///
+        /// This performs the image transfer only. A complete userspace
+        /// driver must also perform the chipset's reset, patch-enable,
+        /// firmware-start, EEPROM, calibration, and MCU channel sequences.
+        pub fn load_mt7612u_firmware(
+            &self,
+            patch: &super::Mt7612uRomPatch,
+            fw: &super::Mt7612uFirmware,
+            timeout: Duration,
+        ) -> io::Result<()> {
+            if self.kind != SupportedDongle::Mt7612u {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "load_mt7612u_firmware requires an MT7612U dongle",
+                ));
+            }
+            for chunk in super::Mt7612uCodec::fw_upload_chunks(
+                super::Mt7612uCodec::PATCH_LOAD_ADDR,
+                &patch.payload,
+                super::Mt7612uCodec::ROM_PATCH_MAX_CHUNK_LEN,
+            ) {
+                self.upload_mt7612u_chunk(&chunk, timeout)?;
+            }
+            for (base, bytes) in [
+                (super::Mt7612uCodec::FW_ILM_LOAD_ADDR, &fw.ilm),
+                (super::Mt7612uCodec::FW_DLM_LOAD_ADDR, &fw.dlm),
+            ] {
+                for chunk in super::Mt7612uCodec::fw_upload_chunks(
+                    base,
+                    bytes,
+                    super::Mt7612uCodec::FW_MAX_CHUNK_LEN,
+                ) {
+                    self.upload_mt7612u_chunk(&chunk, timeout)?;
+                }
+            }
             Ok(())
         }
 

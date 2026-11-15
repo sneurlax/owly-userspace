@@ -1,44 +1,45 @@
-//! Probes attached AR9271 / MT7612U USB Wi-Fi dongles via `nusb` and verifies endpoint selection.
+//! Hardware discovery probe for clean-room userspace USB Wi-Fi dongles.
+//!
+//! Run with:
+//! `cargo run --features usb --example usb_probe`
+//! `cargo run --features usb --example usb_probe -- --fw-check <rom_patch.bin> <fw.bin>`
 
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use owly_userspace::air::usb::{DetectedDongle, SupportedDongle, discover_dongles};
 use owly_userspace::usb_radio::nusb_transport::UsbRadioHandle;
-use owly_userspace::usb_radio::{UsbChipset, select_endpoints};
+use owly_userspace::usb_radio::{
+    Mt7612uCodec, Mt7612uFirmware, Mt7612uRomPatch, UsbChipset, select_endpoints,
+};
 
 fn read_sysfs_bulk_endpoints(dongle: &DetectedDongle) -> Vec<(u8, usize)> {
-    let Ok(entries) = fs::read_dir("/sys/bus/usb/devices") else {
+    let sys_usb = Path::new("/sys/bus/usb/devices");
+    let Ok(entries) = fs::read_dir(sys_usb) else {
         return Vec::new();
     };
-    let want_vid = format!("{:04x}", dongle.vendor_id);
-    let want_pid = format!("{:04x}", dongle.product_id);
-
+    let want_bus = dongle.bus_id.trim_start_matches('0');
     for entry in entries.flatten() {
         let dev_dir = entry.path();
-        let vid = fs::read_to_string(dev_dir.join("idVendor"))
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        let pid = fs::read_to_string(dev_dir.join("idProduct"))
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        let devnum: Option<u8> = fs::read_to_string(dev_dir.join("devnum"))
-            .ok()
-            .and_then(|s| s.trim().parse().ok());
-        if vid != want_vid || pid != want_pid || devnum != Some(dongle.device_address) {
+        let busnum = fs::read_to_string(dev_dir.join("busnum")).unwrap_or_default();
+        let devnum = fs::read_to_string(dev_dir.join("devnum")).unwrap_or_default();
+        if busnum.trim().trim_start_matches('0') != want_bus {
             continue;
         }
-        let Ok(children) = fs::read_dir(&dev_dir) else {
+        if devnum.trim().parse::<u8>().ok() != Some(dongle.device_address) {
+            continue;
+        }
+        let Ok(subs) = fs::read_dir(&dev_dir) else {
             continue;
         };
-        for child in children.flatten() {
-            let p = child.path();
-            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if !name.contains(':') {
+        for sub in subs.flatten() {
+            let p = sub.path();
+            if !p.is_dir()
+                || !p
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().contains(':'))
+            {
                 continue;
             }
             let eps = read_interface_bulk_endpoints(&p);
@@ -81,7 +82,61 @@ fn read_interface_bulk_endpoints(intf_dir: &Path) -> Vec<(u8, usize)> {
     eps
 }
 
+fn run_fw_check(patch_path: &str, fw_path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let patch_bytes = fs::read(patch_path)?;
+    let fw_bytes = fs::read(fw_path)?;
+    let patch = Mt7612uRomPatch::parse(&patch_bytes)?;
+    let fw = Mt7612uFirmware::parse(&fw_bytes)?;
+    let patch_chunks = Mt7612uCodec::fw_upload_chunks(
+        Mt7612uCodec::PATCH_LOAD_ADDR,
+        &patch.payload,
+        Mt7612uCodec::ROM_PATCH_MAX_CHUNK_LEN,
+    );
+    let ilm_chunks = Mt7612uCodec::fw_upload_chunks(
+        Mt7612uCodec::FW_ILM_LOAD_ADDR,
+        &fw.ilm,
+        Mt7612uCodec::FW_MAX_CHUNK_LEN,
+    );
+    let dlm_chunks = Mt7612uCodec::fw_upload_chunks(
+        Mt7612uCodec::FW_DLM_LOAD_ADDR,
+        &fw.dlm,
+        Mt7612uCodec::FW_MAX_CHUNK_LEN,
+    );
+    println!(
+        "ROM_PATCH platform={:?} build_time={:?} hw_sw=0x{:08x} patch_ver=0x{:08x} csum=0x{:04x} payload={} chunks={}",
+        patch.platform,
+        patch.build_time,
+        patch.hw_sw_ver,
+        patch.patch_ver,
+        patch.checksum,
+        patch.payload.len(),
+        patch_chunks.len()
+    );
+    println!(
+        "FW_IMAGE build_time={:?} build_ver={} fw_ver={} ilm={} (chunks={}) dlm={} (chunks={})",
+        fw.build_time,
+        fw.build_ver,
+        fw.fw_ver,
+        fw.ilm_len,
+        ilm_chunks.len(),
+        fw.dlm_len,
+        dlm_chunks.len()
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(pos) = args.iter().position(|a| a == "--fw-check") {
+        let patch_path = args
+            .get(pos + 1)
+            .ok_or("usage: usb_probe --fw-check <rom_patch.bin> <fw.bin>")?;
+        let fw_path = args
+            .get(pos + 2)
+            .ok_or("usage: usb_probe --fw-check <rom_patch.bin> <fw.bin>")?;
+        run_fw_check(patch_path, fw_path)?;
+    }
+
     let dongles = discover_dongles()?;
     if dongles.is_empty() {
         println!("NO_SUPPORTED_DONGLE_FOUND");
@@ -129,6 +184,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     handle.cmd_in_ep.map(|e| format!("0x{e:02x}")),
                     handle.in_max_packet
                 );
+                if handle.kind == SupportedDongle::Mt7612u {
+                    match handle
+                        .read_reg_u32(Mt7612uCodec::REG_ASIC_VERSION, Duration::from_secs(1))
+                    {
+                        Ok(ver) => println!("  asic_version=0x{ver:08x}"),
+                        Err(e) => println!("  asic_version=ERR ({e})"),
+                    }
+                }
             }
             Err(err) => {
                 println!("  nusb_open=UNAVAILABLE ({err})");

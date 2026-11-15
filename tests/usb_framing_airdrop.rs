@@ -3,7 +3,8 @@ use owly_userspace::owly_airdrop::proto::sender::Outcome;
 use owly_userspace::owly_awdl::channel::Channel;
 use owly_userspace::owly_awdl::{Frame, MacAddr, TxRate};
 use owly_userspace::usb_radio::{
-    Ar9271Codec, Mt7612uCodec, RadioWire, UsbChipset, select_endpoints,
+    Ar9271Codec, Mt7612uCodec, Mt7612uFirmware, Mt7612uRomPatch, RadioWire, UsbChipset,
+    select_endpoints,
 };
 use owly_userspace::{
     DEFAULT_RECEIVER_PORT, UserspaceNode, UserspaceReceiveEvent, default_awdl_config,
@@ -62,6 +63,8 @@ fn codecs_encapsulate_and_decapsulate_rx_with_rssi() {
 
     let mt_ctrl = Mt7612uCodec::channel_config_transfers(Channel(149)).unwrap();
     assert_eq!(mt_ctrl.len(), 3);
+    assert_eq!(mt_ctrl[0].request, Mt7612uCodec::VEND_WRITE_CFG);
+    assert_eq!(mt_ctrl[2].request, Mt7612uCodec::VEND_MULTI_WRITE);
 
     let ar = Ar9271Codec;
     let ar_tx = ar.encapsulate_tx(&frame);
@@ -73,6 +76,102 @@ fn codecs_encapsulate_and_decapsulate_rx_with_rssi() {
     let fw = Ar9271Codec::fw_download_transfers(&vec![0xa5u8; 9000], 0x5010);
     assert_eq!(fw.len(), 4); // 3 chunks + 1 completion ctrl
     assert_eq!(fw.last().unwrap().request, Ar9271Codec::FW_DOWNLOAD_COMP);
+}
+
+#[test]
+fn mt7612u_control_plane_firmware_mcu_and_monitor_setup() {
+    let rd = Mt7612uCodec::vendor_read_reg(Mt7612uCodec::REG_ASIC_VERSION);
+    assert_eq!(rd.request_type, 0xc0);
+    assert_eq!(rd.request, Mt7612uCodec::VEND_MULTI_READ);
+    assert_eq!(rd.index, 0x0000);
+
+    let high_rd = Mt7612uCodec::vendor_read_reg(0x1234_5678);
+    assert_eq!(high_rd.value, 0x1234);
+    assert_eq!(high_rd.index, 0x5678);
+
+    let wr = Mt7612uCodec::vendor_write_reg(Mt7612uCodec::REG_RX_FILTR_CFG, 0x0f);
+    assert_eq!(wr.request_type, 0x40);
+    assert_eq!(wr.request, Mt7612uCodec::VEND_MULTI_WRITE);
+    assert_eq!(wr.index, Mt7612uCodec::REG_RX_FILTR_CFG as u16);
+
+    assert_eq!(
+        Mt7612uCodec::vendor_read_cfg(0x0200).request,
+        Mt7612uCodec::VEND_READ_CFG
+    );
+    let fce = Mt7612uCodec::vendor_write_fce(Mt7612uCodec::REG_FCE_DMA_ADDR, 0x0009_0000);
+    assert_eq!(fce[0].request, Mt7612uCodec::VEND_WRITE_FCE);
+    assert_eq!(fce[0].value, 0x0000);
+    assert_eq!(fce[0].index, Mt7612uCodec::REG_FCE_DMA_ADDR as u16);
+    assert!(fce[0].data.is_empty());
+    assert_eq!(fce[1].request, Mt7612uCodec::VEND_WRITE_FCE);
+    assert_eq!(fce[1].value, 0x0009);
+    assert_eq!(fce[1].index, Mt7612uCodec::REG_FCE_DMA_ADDR as u16 + 2);
+    assert!(fce[1].data.is_empty());
+    assert_eq!(
+        Mt7612uCodec::vendor_dev_mode(Mt7612uCodec::VEND_DEV_MODE_RESET_IVB).value,
+        0x12
+    );
+
+    let mut patch_bytes = Vec::new();
+    patch_bytes.extend_from_slice(b"20140408060640a\n");
+    patch_bytes.extend_from_slice(b"ALPS");
+    patch_bytes.extend_from_slice(&0x8a10_8a10u32.to_be_bytes());
+    patch_bytes.extend_from_slice(&0x0000_0010u32.to_be_bytes());
+    patch_bytes.extend_from_slice(&0x19efu16.to_be_bytes());
+    patch_bytes.extend_from_slice(&[0xaau8; 100]);
+    let patch = Mt7612uRomPatch::parse(&patch_bytes).expect("valid patch");
+    assert_eq!(patch.platform, "ALPS");
+    assert_eq!(patch.build_time, "20140408060640a");
+    assert_eq!(patch.payload.len(), 100);
+    assert!(Mt7612uRomPatch::parse(&patch_bytes[..30]).is_err());
+
+    let mut fw_bytes = Vec::new();
+    fw_bytes.extend_from_slice(&16u32.to_le_bytes());
+    fw_bytes.extend_from_slice(&12u32.to_le_bytes());
+    fw_bytes.extend_from_slice(&1u16.to_le_bytes());
+    fw_bytes.extend_from_slice(&2u16.to_le_bytes());
+    fw_bytes.extend_from_slice(&[0u8; 4]);
+    fw_bytes.extend_from_slice(b"201406241830____");
+    fw_bytes.extend_from_slice(&[0x11u8; 16]);
+    fw_bytes.extend_from_slice(&[0x22u8; 12]);
+    let fw = Mt7612uFirmware::parse(&fw_bytes).expect("valid fw");
+    assert_eq!(fw.ilm_len, 16);
+    assert_eq!(fw.dlm_len, 12);
+    assert_eq!(fw.build_time, "201406241830____");
+    assert!(Mt7612uFirmware::parse(&fw_bytes[..fw_bytes.len() - 1]).is_err());
+
+    let mcu = Mt7612uCodec::encode_mcu_cmd(0x1f, 0x05, &[1, 2, 3]);
+    assert_eq!(mcu.len(), 12); // 4 tx_info + 4 padded + 4 trailer
+    assert_eq!(
+        u32::from_le_bytes(mcu[0..4].try_into().unwrap()),
+        Mt7612uCodec::MCU_MSG_TYPE_CMD | (0x1f << 20) | (0x05 << 16) | 4
+    );
+
+    let chunks = Mt7612uCodec::fw_upload_chunks(Mt7612uCodec::PATCH_LOAD_ADDR, &[0x33u8; 300], 128);
+    assert_eq!(chunks.len(), 3);
+    assert_eq!(chunks[1].dma_addr, Mt7612uCodec::PATCH_LOAD_ADDR + 128);
+    assert_eq!(chunks[2].dma_len, 44);
+    assert_eq!(chunks[0].addr_ctrl[0].request, Mt7612uCodec::VEND_WRITE_FCE);
+
+    let unaligned =
+        Mt7612uCodec::fw_upload_chunks(Mt7612uCodec::PATCH_LOAD_ADDR, &[0x33u8; 5], 128);
+    assert_eq!(
+        u32::from_le_bytes(unaligned[0].bulk_frame[..4].try_into().unwrap()),
+        Mt7612uCodec::MCU_MSG_TYPE_CMD | Mt7612uCodec::MCU_MSG_PORT_CPU_TX | 5
+    );
+    assert_eq!(unaligned[0].bulk_frame.len(), 4 + 8 + 4);
+    assert_eq!(unaligned[0].len_ctrl[0].value, 0);
+    assert_eq!(unaligned[0].len_ctrl[1].value, 8);
+
+    let mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+    for ch in [Channel(6), Channel(44), Channel(149)] {
+        let init = Mt7612uCodec::active_monitor_init_transfers(mac, ch).unwrap();
+        assert_eq!(init[0].index, Mt7612uCodec::REG_MAC_ADDR_DW0 as u16);
+        assert_eq!(init[0].data, [0x02, 0x11, 0x22, 0x33]);
+        assert_eq!(init[1].index, Mt7612uCodec::REG_MAC_ADDR_DW1 as u16);
+        assert_eq!(init[1].data, [0x44, 0x55, 0xff, 0x00]);
+    }
+    assert!(Mt7612uCodec::active_monitor_init_transfers(mac, Channel(200)).is_err());
 }
 
 #[test]
