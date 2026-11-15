@@ -18,6 +18,95 @@ pub struct VendorCtrlTransfer {
     pub data: Vec<u8>,
 }
 
+/// USB Wi-Fi chipset family for bulk/control wire framing and endpoint selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsbChipset {
+    Ar9271,
+    Mt7612u,
+}
+
+/// Bulk endpoints chosen from a USB alternate setting descriptor list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectedEndpoints {
+    pub bulk_out_ep: u8,
+    pub bulk_in_ep: u8,
+    pub cmd_out_ep: Option<u8>,
+    pub cmd_in_ep: Option<u8>,
+    pub in_max_packet: usize,
+}
+
+/// Selects TX/RX data (and optional MCU command) bulk endpoints for `chipset` from `(address, max_packet_size)` pairs.
+///
+/// On real MT7612U (`0e8d:7612`) hardware, inband MCU endpoint `0x08` appears before `0x04` in
+/// the USB interface descriptor; picking `0x04`/`0x84` avoids sending 802.11 frames to the MCU pipe.
+pub fn select_endpoints(
+    chipset: UsbChipset,
+    bulk_eps: &[(u8, usize)],
+) -> Option<SelectedEndpoints> {
+    let is_in = |addr: u8| addr & 0x80 != 0;
+    let in_mps = |target: u8| {
+        bulk_eps
+            .iter()
+            .find(|&&(addr, _)| addr == target)
+            .map(|&(_, mps)| mps.max(64))
+            .unwrap_or(512)
+    };
+
+    match chipset {
+        UsbChipset::Mt7612u => {
+            let bulk_out_ep = bulk_eps
+                .iter()
+                .find(|&&(addr, _)| addr == Mt7612uCodec::EP_OUT_TX_DATA)
+                .or_else(|| {
+                    bulk_eps
+                        .iter()
+                        .find(|&&(addr, _)| !is_in(addr) && addr != Mt7612uCodec::EP_OUT_INBAND_CMD)
+                })
+                .or_else(|| bulk_eps.iter().find(|&&(addr, _)| !is_in(addr)))?
+                .0;
+            let bulk_in_ep = bulk_eps
+                .iter()
+                .find(|&&(addr, _)| addr == Mt7612uCodec::EP_IN_RX_DATA)
+                .or_else(|| bulk_eps.iter().find(|&&(addr, _)| is_in(addr)))?
+                .0;
+            let cmd_out_ep = bulk_eps
+                .iter()
+                .find(|&&(addr, _)| addr == Mt7612uCodec::EP_OUT_INBAND_CMD)
+                .map(|&(addr, _)| addr);
+            let cmd_in_ep = bulk_eps
+                .iter()
+                .find(|&&(addr, _)| addr == Mt7612uCodec::EP_IN_RX_CMD)
+                .map(|&(addr, _)| addr);
+            Some(SelectedEndpoints {
+                bulk_out_ep,
+                bulk_in_ep,
+                cmd_out_ep,
+                cmd_in_ep,
+                in_max_packet: in_mps(bulk_in_ep),
+            })
+        }
+        UsbChipset::Ar9271 => {
+            let bulk_out_ep = bulk_eps
+                .iter()
+                .find(|&&(addr, _)| addr == Ar9271Codec::USB_EP_OUT_WLAN_TX)
+                .or_else(|| bulk_eps.iter().find(|&&(addr, _)| !is_in(addr)))?
+                .0;
+            let bulk_in_ep = bulk_eps
+                .iter()
+                .find(|&&(addr, _)| addr == Ar9271Codec::USB_EP_IN_WLAN_RX)
+                .or_else(|| bulk_eps.iter().find(|&&(addr, _)| is_in(addr)))?
+                .0;
+            Some(SelectedEndpoints {
+                bulk_out_ep,
+                bulk_in_ep,
+                cmd_out_ep: None,
+                cmd_in_ep: None,
+                in_max_packet: in_mps(bulk_in_ep),
+            })
+        }
+    }
+}
+
 /// Abstract wire encapsulation/decapsulation for userspace USB Wi-Fi bulk URBs.
 pub trait RadioWire {
     fn name(&self) -> &'static str;
@@ -46,6 +135,11 @@ impl Mt7612uCodec {
     pub const VEND_MULTI_WRITE: u8 = 0x02;
     pub const VEND_READ_CFG: u8 = 0x43;
     pub const VEND_WRITE_CFG: u8 = 0x46;
+
+    pub const EP_OUT_TX_DATA: u8 = 0x04;
+    pub const EP_OUT_INBAND_CMD: u8 = 0x08;
+    pub const EP_IN_RX_DATA: u8 = 0x84;
+    pub const EP_IN_RX_CMD: u8 = 0x85;
 
     const RX_MAGIC_TAG: u16 = 0x7612;
 
@@ -174,6 +268,8 @@ impl Ar9271Codec {
     pub const EP_MGMT: u8 = 0x02;
     pub const FW_DOWNLOAD_REQ: u8 = 0x30;
     pub const FW_DOWNLOAD_COMP: u8 = 0x31;
+    pub const USB_EP_OUT_WLAN_TX: u8 = 0x01;
+    pub const USB_EP_IN_WLAN_RX: u8 = 0x82;
 
     /// Builds an AR9271 RX USB packet (`HTC 8B + rx_status 24B + 802.11 MPDU`).
     pub fn encode_rx_packet(mpdu: &[u8], rssi_dbm: i8) -> Vec<u8> {
@@ -289,9 +385,18 @@ pub mod nusb_transport {
 
     use nusb::MaybeFuture;
     use nusb::descriptors::TransferType;
-    use nusb::transfer::{Buffer, Bulk, ControlOut, ControlType, Direction, In, Out, Recipient};
+    use nusb::transfer::{Buffer, Bulk, ControlOut, ControlType, In, Out, Recipient};
 
     use crate::air::usb::{DetectedDongle, SupportedDongle};
+
+    impl From<SupportedDongle> for super::UsbChipset {
+        fn from(value: SupportedDongle) -> Self {
+            match value {
+                SupportedDongle::Ar9271 => Self::Ar9271,
+                SupportedDongle::Mt7612u => Self::Mt7612u,
+            }
+        }
+    }
 
     /// Open `nusb` USB device handle with discovered bulk IN/OUT endpoints.
     pub struct UsbRadioHandle {
@@ -299,13 +404,15 @@ pub mod nusb_transport {
         pub interface_number: u8,
         pub bulk_out_ep: u8,
         pub bulk_in_ep: u8,
+        pub cmd_out_ep: Option<u8>,
+        pub cmd_in_ep: Option<u8>,
         pub in_max_packet: usize,
         interface: nusb::Interface,
     }
 
     impl UsbRadioHandle {
         /// Opens the USB device matching `dongle` (`bus_id` + `device_address`), claims its
-        /// primary interface, and locates its first Bulk IN and Bulk OUT endpoints.
+        /// primary interface, and selects chipset-aware Bulk IN/OUT endpoints.
         pub fn open(dongle: &DetectedDongle) -> io::Result<Self> {
             let info = nusb::list_devices()
                 .wait()
@@ -326,29 +433,16 @@ pub mod nusb_transport {
             let device = info.open().wait().map_err(io::Error::other)?;
             let cfg = device.active_configuration().map_err(io::Error::other)?;
 
-            let mut chosen: Option<(u8, u8, u8, usize)> = None;
+            let mut chosen: Option<(u8, super::SelectedEndpoints)> = None;
             for group in cfg.interfaces() {
                 for alt in group.alt_settings() {
-                    let mut bulk_out = None;
-                    let mut bulk_in = None;
-                    let mut in_mps = 512usize;
-                    for ep in alt.endpoints() {
-                        if ep.transfer_type() == TransferType::Bulk {
-                            match ep.direction() {
-                                Direction::Out => {
-                                    bulk_out.get_or_insert(ep.address());
-                                }
-                                Direction::In => {
-                                    if bulk_in.is_none() {
-                                        bulk_in = Some(ep.address());
-                                        in_mps = ep.max_packet_size().max(64);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if let (Some(out_ep), Some(in_ep)) = (bulk_out, bulk_in) {
-                        chosen = Some((alt.interface_number(), out_ep, in_ep, in_mps));
+                    let bulk_eps: Vec<(u8, usize)> = alt
+                        .endpoints()
+                        .filter(|ep| ep.transfer_type() == TransferType::Bulk)
+                        .map(|ep| (ep.address(), ep.max_packet_size()))
+                        .collect();
+                    if let Some(selected) = super::select_endpoints(dongle.kind.into(), &bulk_eps) {
+                        chosen = Some((alt.interface_number(), selected));
                         break;
                     }
                 }
@@ -357,10 +451,9 @@ pub mod nusb_transport {
                 }
             }
 
-            let (interface_number, bulk_out_ep, bulk_in_ep, in_max_packet) =
-                chosen.ok_or_else(|| {
-                    io::Error::other("USB device exposes no Bulk IN/OUT endpoint pair")
-                })?;
+            let (interface_number, selected) = chosen.ok_or_else(|| {
+                io::Error::other("USB device exposes no Bulk IN/OUT endpoint pair")
+            })?;
 
             let interface = device
                 .claim_interface(interface_number)
@@ -370,9 +463,11 @@ pub mod nusb_transport {
             Ok(Self {
                 kind: dongle.kind,
                 interface_number,
-                bulk_out_ep,
-                bulk_in_ep,
-                in_max_packet,
+                bulk_out_ep: selected.bulk_out_ep,
+                bulk_in_ep: selected.bulk_in_ep,
+                cmd_out_ep: selected.cmd_out_ep,
+                cmd_in_ep: selected.cmd_in_ep,
+                in_max_packet: selected.in_max_packet,
                 interface,
             })
         }
@@ -400,11 +495,42 @@ pub mod nusb_transport {
             Ok(())
         }
 
-        /// Sends a USB bulk OUT buffer.
+        /// Sends a USB bulk OUT data frame buffer.
         pub fn send_bulk(&self, data: &[u8], timeout: Duration) -> io::Result<()> {
+            self.send_to_ep(self.bulk_out_ep, data, timeout)
+        }
+
+        /// Sends a USB bulk OUT MCU/inband command buffer (MT7612U `0x08`).
+        pub fn send_cmd(&self, data: &[u8], timeout: Duration) -> io::Result<()> {
+            let ep = self.cmd_out_ep.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "dongle exposes no bulk command OUT endpoint",
+                )
+            })?;
+            self.send_to_ep(ep, data, timeout)
+        }
+
+        /// Reads up to `min_bytes` (rounded up to `in_max_packet`) from Bulk IN data endpoint.
+        pub fn recv_bulk(&self, min_bytes: usize, timeout: Duration) -> io::Result<Vec<u8>> {
+            self.recv_from_ep(self.bulk_in_ep, min_bytes, timeout)
+        }
+
+        /// Reads up to `min_bytes` (rounded up to `in_max_packet`) from Bulk IN command endpoint.
+        pub fn recv_cmd(&self, min_bytes: usize, timeout: Duration) -> io::Result<Vec<u8>> {
+            let ep = self.cmd_in_ep.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "dongle exposes no bulk command IN endpoint",
+                )
+            })?;
+            self.recv_from_ep(ep, min_bytes, timeout)
+        }
+
+        fn send_to_ep(&self, ep_addr: u8, data: &[u8], timeout: Duration) -> io::Result<()> {
             let mut ep = self
                 .interface
-                .endpoint::<Bulk, Out>(self.bulk_out_ep)
+                .endpoint::<Bulk, Out>(ep_addr)
                 .map_err(io::Error::other)?;
             ep.transfer_blocking(data.to_vec().into(), timeout)
                 .into_result()
@@ -412,11 +538,15 @@ pub mod nusb_transport {
             Ok(())
         }
 
-        /// Reads up to `min_bytes` (rounded up to `in_max_packet`) from Bulk IN.
-        pub fn recv_bulk(&self, min_bytes: usize, timeout: Duration) -> io::Result<Vec<u8>> {
+        fn recv_from_ep(
+            &self,
+            ep_addr: u8,
+            min_bytes: usize,
+            timeout: Duration,
+        ) -> io::Result<Vec<u8>> {
             let mut ep = self
                 .interface
-                .endpoint::<Bulk, In>(self.bulk_in_ep)
+                .endpoint::<Bulk, In>(ep_addr)
                 .map_err(io::Error::other)?;
             let aligned = min_bytes.max(1).div_ceil(self.in_max_packet) * self.in_max_packet;
             let buf = ep

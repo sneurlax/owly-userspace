@@ -271,10 +271,13 @@ pub mod usb {
     pub fn discover_dongles() -> io::Result<Vec<DetectedDongle>> {
         let mut found = Vec::new();
         for dev in nusb::list_devices().wait().map_err(io::Error::other)? {
-            let kind = match (dev.vendor_id(), dev.product_id()) {
-                (0x0cf3, 0x9271) => Some(SupportedDongle::Ar9271),
-                (0x0e8d, 0x7612) => Some(SupportedDongle::Mt7612u),
-                _ => None,
+            let id = (dev.vendor_id(), dev.product_id());
+            let kind = if id == crate::usb_radio::Ar9271Codec::USB_ID {
+                Some(SupportedDongle::Ar9271)
+            } else if crate::usb_radio::Mt7612uCodec::SUPPORTED_USB_IDS.contains(&id) {
+                Some(SupportedDongle::Mt7612u)
+            } else {
+                None
             };
             if let Some(kind) = kind {
                 found.push(DetectedDongle {

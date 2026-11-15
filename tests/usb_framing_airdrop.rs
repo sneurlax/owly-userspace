@@ -2,10 +2,40 @@ use owly_userspace::owly_airdrop::proto::mdns::{BrowseEvent, RECEIVER_FLAGS, SUP
 use owly_userspace::owly_airdrop::proto::sender::Outcome;
 use owly_userspace::owly_awdl::channel::Channel;
 use owly_userspace::owly_awdl::{Frame, MacAddr, TxRate};
-use owly_userspace::usb_radio::{Ar9271Codec, Mt7612uCodec, RadioWire};
+use owly_userspace::usb_radio::{
+    Ar9271Codec, Mt7612uCodec, RadioWire, UsbChipset, select_endpoints,
+};
 use owly_userspace::{
     DEFAULT_RECEIVER_PORT, UserspaceNode, UserspaceReceiveEvent, default_awdl_config,
 };
+
+#[test]
+fn mt7612u_endpoint_selection_skips_inband_cmd_ep08() {
+    // Exact descriptor order reported by a physical PAU0D (0e8d:7612).
+    let eps = [
+        (0x84u8, 512usize),
+        (0x85, 512),
+        (0x08, 512),
+        (0x04, 512),
+        (0x05, 512),
+        (0x06, 512),
+        (0x07, 512),
+        (0x09, 512),
+    ];
+    let sel = select_endpoints(UsbChipset::Mt7612u, &eps).expect("MT7612U endpoints");
+    assert_eq!(sel.bulk_out_ep, 0x04);
+    assert_eq!(sel.bulk_in_ep, 0x84);
+    assert_eq!(sel.cmd_out_ep, Some(0x08));
+    assert_eq!(sel.cmd_in_ep, Some(0x85));
+    assert_eq!(sel.in_max_packet, 512);
+
+    let ar = select_endpoints(UsbChipset::Ar9271, &[(0x01, 512), (0x82, 512)])
+        .expect("AR9271 endpoints");
+    assert_eq!(ar.bulk_out_ep, 0x01);
+    assert_eq!(ar.bulk_in_ep, 0x82);
+    assert_eq!(ar.cmd_out_ep, None);
+    assert_eq!(ar.cmd_in_ep, None);
+}
 
 #[test]
 fn codecs_encapsulate_and_decapsulate_rx_with_rssi() {

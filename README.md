@@ -15,15 +15,21 @@ A pure-Rust (`#![forbid(unsafe_code)]`), zero-kernel-driver, zero-TAP, zero-root
 
 ## What's New in 0.2.0
 
-- **`usb_radio` (`Mt7612uCodec`, `Ar9271Codec`, `UsbTransport` under `--features usb`):** Clean-room `#![forbid(unsafe_code)]` IEEE 802.11 / AWDL bulk URB framing, vendor control sequences (`MT7612U` channel config & `AR9271` firmware download chunks), and optional `nusb` bulk/control I/O verified end-to-end with the 7-layer AirDrop stack (`tests/usb_framing_airdrop.rs`).
+- **`usb_radio` (`Mt7612uCodec`, `Ar9271Codec`, `UsbRadioHandle` under `--features usb`):** Clean-room `#![forbid(unsafe_code)]` IEEE 802.11 / AWDL bulk URB framing, vendor control sequences (`MT7612U` channel config & `AR9271` firmware download chunks), chipset-aware endpoint selection (`select_endpoints` skipping MT7612U's `0x08` inband command endpoint to pick `0x04`/`0x84` data + `0x08`/`0x85` MCU pipes), `examples/usb_probe.rs` hardware probe, and optional `nusb` bulk/control I/O verified end-to-end with the 7-layer AirDrop stack (`tests/usb_framing_airdrop.rs`).
 - **Golden OWL Wire Vectors & Adversarial Fuzz Suite (`tests/owl_vectors_and_fuzz.rs`):** Deterministic C-`owl` PSF/MIF wire vectors (`tests/vectors/`) and 2,600+ malformed/mutated inputs exercising `owly_awdl`, `Ipv6Packet`, `MdnsMessage`, radiotap parsing, and `UserspaceNode::step`.
 - **Cross-Host UDP Radiotap Bridge (`examples/udp_bridge.rs`):** Streams 802.11 Radiotap frames between two hosts over UDP sockets while optionally capturing a live Radiotap PCAP.
+
+## PAU0D (`MT7612U`, `0e8d:7612`) Hardware Notes
+
+- Prefer a USB 2.0 High-Speed port or set `options mt76_usb disable_usb_sg=1` (on Linux xHCI USB 3.0 hosts where `mt76x2u` otherwise stalls on `MAC RX failed to stop`).
+- Physical `0e8d:7612` interfaces expose `0x08` OUT before `0x04` OUT in descriptor order (`0x84` RX data, `0x85` RX cmd, `0x08` TX inband cmd, `0x04`–`0x07`/`0x09` TX WMM queues); `select_endpoints` targets `0x04`/`0x84` for 802.11 data and `0x08`/`0x85` for MCU commands.
 
 ## Quick Start
 
 ```bash
 cargo test --all-features
 cargo run --example virtual_airdrop -- --pcap /tmp/awdl.pcap
+cargo run --features usb --example usb_probe
 cargo run --example udp_bridge -- --role rx --bind 0.0.0.0:17777 --peer 192.0.2.2:17777
 ```
 

@@ -36,3 +36,7 @@ unsafe_code = "deny"
 [[example]]
 name = "udp_bridge"
 required-features = ["udp"]
+
+[[example]]
+name = "usb_probe"
+required-features = ["usb"]
